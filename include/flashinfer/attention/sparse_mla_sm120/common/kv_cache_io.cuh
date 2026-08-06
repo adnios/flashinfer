@@ -70,10 +70,7 @@ __device__ __forceinline__ void io_bulk_gather_tile(uint8_t* dst, const int32_t*
   constexpr int COPY_BYTES = KV::KV_SMEM_COPY_BYTES;
   constexpr int SMEM_STRIDE = KV::KV_SMEM_STRIDE;
 
-  if (io_tid == 0) mbarrier_arrive_expect_tx(mbar, BI * COPY_BYTES);
-
-#pragma unroll 1
-  for (int bi = io_tid; bi < BI; bi += IO_THREADS) {
+  auto issue_copy = [&](int bi) {
     int idx = indices[bi];
     idx = (idx >= 0) ? idx : 0;
 
@@ -90,7 +87,23 @@ __device__ __forceinline__ void io_bulk_gather_tile(uint8_t* dst, const int32_t*
       cp_async_bulk_g2s_l2hint(dst + bi * SMEM_STRIDE, src, COPY_BYTES, mbar, cache_policy);
     else
       cp_async_bulk_g2s(dst + bi * SMEM_STRIDE, src, COPY_BYTES, mbar);
+  };
+
+  if (io_tid == 0) mbarrier_arrive_expect_tx(mbar, BI * COPY_BYTES);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+  // GB10/sm121 WAR (flashinfer issue #3700): when two warps interleave cp.async.bulk issue, this
+  // chip intermittently drops a copy's completion and the kernel hangs forever (mbarrier never
+  // flips). Single-warp issue avoids it. Other archs keep the multi-warp path (identical SASS).
+  bar_sync_t<4, IO_THREADS>();
+  if (io_tid < 32) {
+#pragma unroll 1
+    for (int bi = io_tid; bi < BI; bi += 32) issue_copy(bi);
   }
+#else
+#pragma unroll 1
+  for (int bi = io_tid; bi < BI; bi += IO_THREADS) issue_copy(bi);
+#endif
 }
 
 template <ModelType MT, int PAGE_BLOCK_SIZE>
